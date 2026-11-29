@@ -8,7 +8,7 @@ import { sanitizeHtml } from '../public/assets/sanitize.js';
 /* ---------------- Layout ---------------- */
 
 // Change this on every deploy that edits CSS/JS so browsers and Cloudflare fetch the new files.
-export const ASSET_V = '20261119-5';
+export const ASSET_V = '20261129-1';
 const av = (u) => `${u}?v=${ASSET_V}`;
 
 export function layout(site, { title, description, canonical, head = '', body, bodyClass = '' }) {
@@ -30,6 +30,7 @@ ${canonical ? `<link rel="canonical" href="${esc(canonical)}">` : ''}
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:ital,opsz,wght@0,14..32,400;0,14..32,500;0,14..32,600;0,14..32,700;0,14..32,800;1,14..32,400&display=swap">
 <link rel="stylesheet" href="${av('/assets/style.css')}">
 ${themeHead(site.state, av('/assets/themes.css'))}
+${site.turnstileKey ? `<meta name="abr-turnstile" content="${esc(site.turnstileKey)}">` : ''}
 ${head}
 </head>
 <body class="${bodyClass}"${site.state && site.state.theme ? ` data-theme="${esc(site.state.theme.key)}"` : ''}>
@@ -69,6 +70,8 @@ export function subscribeForm(source = 'site', compact = false) {
   return `<form class="sub-form${compact ? ' compact' : ''}" method="post" action="/subscribe" data-subscribe>
     <input type="hidden" name="source" value="${esc(source)}">
     <div class="hp" aria-hidden="true"><label>Website <input name="website" tabindex="-1" autocomplete="off"></label></div>
+    <input type="hidden" name="js" value=""><input type="hidden" name="el" value="">
+    <div class="sub-human"></div>
     ${compact ? '' : '<label class="sr" for="sub-name-' + esc(source) + '">Name</label><input id="sub-name-' + esc(source) + '" name="name" type="text" placeholder="Your name" autocomplete="name">'}
     <label class="sr" for="sub-email-${esc(source)}">Email</label>
     <input id="sub-email-${esc(source)}" name="email" type="email" required placeholder="Your email address" autocomplete="email">

@@ -27,7 +27,9 @@ export function siteConfig(env) {
     ...SITE,
     url: (env && env.SITE_URL ? env.SITE_URL : SITE.url).replace(/\/$/, ''),
     // PDFs are generated with Cloudflare Browser Rendering when its credentials are set.
-    pdf: !!(env && env.CF_ACCOUNT_ID && env.CF_API_TOKEN)
+    pdf: !!(env && env.CF_ACCOUNT_ID && env.CF_API_TOKEN),
+    // Cloudflare Turnstile (human check on the newsletter form). The site key is public; the secret is a Secret.
+    turnstileKey: (env && env.TURNSTILE_SITE_KEY) || ''
   };
 }
 

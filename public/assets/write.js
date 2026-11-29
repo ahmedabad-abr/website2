@@ -1,5 +1,5 @@
 // Write for ABR: contributor accounts (sign up, sign in, reset), dashboard, submit and revise.
-import { sanitizeHtml, textFromHtml } from '/assets/sanitize.js?v=20261119-5';
+import { sanitizeHtml, textFromHtml } from '/assets/sanitize.js?v=20261129-1';
 
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

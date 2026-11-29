@@ -250,6 +250,9 @@ a.btn { display: inline-block; text-decoration: none; }
 .sub-form .btn { padding: 11px 20px; font-size: 14px; }
 .sub-form .sub-msg { flex-basis: 100%; margin: 4px 0 0; font-size: 14px; min-height: 0; }
 .sub-form .sub-msg:empty { display: none; }
+.sub-form .sub-human { flex-basis: 100%; }
+.sub-form .sub-human:empty { display: none; }
+.sub-form.done .sub-human { display: none; }
 .sub-form.done input, .sub-form.done button { display: none; }
 .hp { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

@@ -375,17 +375,40 @@ function meta(request) {
   return { ip: request.headers.get('CF-Connecting-IP') || '', ua: (request.headers.get('User-Agent') || '').slice(0, 300) };
 }
 
+// Cloudflare Turnstile: verify the token the reader's browser got from the widget.
+async function turnstileOk(env, token, ip) {
+  if (!env.TURNSTILE_SECRET) return true;            // not set up yet: the other checks still apply
+  if (!token || String(token).length > 2048) return false;
+  const f = new FormData();
+  f.append('secret', env.TURNSTILE_SECRET);
+  f.append('response', String(token));
+  if (ip) f.append('remoteip', ip);
+  try {
+    const r = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body: f });
+    const j = await r.json();
+    return !!j.success;
+  } catch { return false; }
+}
+
 async function subscribePost(request, env, site) {
   const b = await formBody(request);
   const wantsJson = (request.headers.get('accept') || '').includes('application/json');
+  const fail = (msg, status = 400) => wantsJson ? json({ ok: false, error: msg })
+    : html(messagePage(site, 'Subscription not completed', escapeHtml(msg) + ' <a href="/subscribe">Try again</a>.'), status);
+  const done = () => wantsJson ? json({ ok: true })
+    : html(messagePage(site, 'Check your inbox', 'We’ve sent you an email with a link to confirm your subscription. If it doesn’t arrive in a few minutes, check your spam folder.'), 200);
+  // Bots that post the form directly, fill the hidden trap field or submit in under a second
+  // are answered as if it worked, but nothing is sent.
+  if (b.website) return done();
+  if (b.js !== '1') return fail('Please turn on JavaScript in your browser to subscribe.');
+  if (!(Number(b.el) >= 800)) return done();
+  const m = meta(request);
+  if (!(await turnstileOk(env, b['cf-turnstile-response'], m.ip))) return fail('We couldn’t confirm you’re a person. Please reload the page and try again.');
   try {
-    await backend(env, 'public.subscribe', { email: b.email, name: b.name, website: b.website, source: b.source }, '', meta(request));
-    if (wantsJson) return json({ ok: true });
-    return html(messagePage(site, 'Check your inbox', 'We’ve sent you an email with a link to confirm your subscription. If it doesn’t arrive in a few minutes, check your spam folder.'), 200);
+    await backend(env, 'public.subscribe', { email: b.email, name: b.name, website: b.website, source: b.source }, '', m);
+    return done();
   } catch (err) {
-    const msg = err instanceof BackendError ? err.message : 'Something went wrong. Please try again.';
-    if (wantsJson) return json({ ok: false, error: msg });
-    return html(messagePage(site, 'Subscription not completed', escapeHtml(msg) + ' <a href="/subscribe">Try again</a>.'), 400);
+    return fail(err instanceof BackendError ? err.message : 'Something went wrong. Please try again.');
   }
 }
 
@@ -420,7 +443,8 @@ async function proxy(request, env) {
   }
   try {
     let data;
-    if (/^public\.greeting\.(create|send)$/.test(body.action)) {
+    if (/^public\.greeting\.(create|send)$/.test(body.action) || body.action === 'public.subscribe') {
+      // Newsletter sign-ups only come through /subscribe, where the human check runs.
       return json({ ok: false, error: 'Not allowed.' }, 403);
     } else if (body.action === 'greeting.request') {
       data = await requestGreeting(env, payload, meta(request), greetingDoc, htmlToPdf, siteConfig(env));

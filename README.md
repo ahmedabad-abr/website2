@@ -416,3 +416,30 @@ public/portal/               the editorial portal (login, editor, approval queue
 public/_headers              security and caching headers
 wrangler.toml                Cloudflare Worker settings (entry src/worker.js, static assets in public/)
 ```
+
+
+## Update: newsletter sign-up protection (29 November 2026)
+
+Bots had been typing strangers' addresses into the newsletter form ("subscription bombing"), so ABR was sending
+confirmation emails to people who never asked. Nobody was added to the list (every sign-up must be confirmed),
+but it wastes the sending quota and can damage the reputation of info@theabr.in.
+
+What now stops it:
+- **Human check:** Cloudflare Turnstile on every sign-up form. It loads only when someone starts using a form and is usually invisible.
+- **Website only:** sign-ups can no longer be made through `/api`, only through the form at `/subscribe`.
+- **Speed and trap checks:** forms posted without JavaScript, submitted in under a second, or with the hidden trap field filled send nothing.
+- **One confirmation per address per day, three in total.** Repeat attempts get the same "check your inbox" answer, but no email is sent.
+- **Per-IP limit:** 3 sign-ups an hour, 6 in six hours.
+- **Throwaway email domains are blocked.** You can add more domains in the portal.
+- **Ceiling:** at most 15 confirmations an hour and 60 a day by default. If a limit is reached, sign-ups pause for 6 hours and the Chair gets an email.
+- **Unconfirmed sign-ups expire after 7 days.**
+- **Portal → Subscribers → Sign-up protection:** today's counts, pause or resume, limits, blocked domains, and "Expire all unconfirmed sign-ups".
+
+**Set up Turnstile (about 5 minutes):**
+1. Cloudflare dashboard → **Turnstile** → **Add widget**. Name it `ABR newsletter` and add the hostname `theabr.in`. For widget mode, choose **Managed**.
+2. Copy the **Site key** into `wrangler.toml`, at `TURNSTILE_SITE_KEY = "..."`. It is public, so it is safe in GitHub.
+3. Copy the **Secret key** into Worker → Settings → Variables and Secrets as a **Secret** named `TURNSTILE_SECRET`. Never put it in GitHub.
+
+Until both keys are set, every other protection above still works.
+
+After deploying: re-run `setup` in Apps Script to add two new Subscribers columns. Then, in Portal → Subscribers, click **Expire all unconfirmed sign-ups** once to cancel the links bots triggered.

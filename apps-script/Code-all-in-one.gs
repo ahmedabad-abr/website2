@@ -1065,6 +1065,7 @@ function notify_(to, subject, html) {
     log_('system', 'notifyFailed', '', to + ': ' + e.message);
   }
 }
+
 /**
  * ABR mail engine: providers (Zoho Mail via Self Client, ZeptoMail, Google), a sending
  * queue with a daily quota, branded HTML templates, campaigns and newsletter subscribers.
@@ -1079,7 +1080,7 @@ var QUEUE_COLS = ['id', 'campaignId', 'kind', 'to', 'name', 'token', 'subject', 
 var CAMPAIGN_COLS = ['id', 'subject', 'preheader', 'audience', 'createdBy', 'createdAt', 'total',
                      'html_1', 'html_2', 'html_3', 'html_4'];
 var SUB_COLS = ['email', 'name', 'status', 'token', 'source', 'createdAt', 'confirmedAt', 'unsubscribedAt', 'ip',
-                'prefs', 'prefsUpdatedAt'];
+                'prefs', 'prefsUpdatedAt', 'confirmSentAt', 'confirmCount'];
 // What a subscriber receives. freq: 'instant' (every new article), 'weekly', 'monthly' or 'off'.
 var SUB_FREQS = ['instant', 'weekly', 'monthly', 'off'];
 var SUB_DEFAULT_PREFS = { freq: 'weekly', sections: [], issues: true, news: true };
@@ -1110,6 +1111,8 @@ var MAIL_ROUTES = {
   'subs.list':           subsList_,
   'subs.add':            subsAdd_,
   'subs.remove':         subsRemove_,
+  'subs.guard.save':     subsGuardSave_,
+  'subs.cleanup':        subsCleanupRoute_,
   'public.subscribe':    publicSubscribe_,
   'public.confirmSubscribe': publicConfirm_,
   'public.unsubscribe':  publicUnsubscribe_,
@@ -1707,15 +1710,96 @@ function findSub_(email) {
   return readRows_('Subscribers', SUB_COLS).filter(function (s) { return s.email === email; })[0] || null;
 }
 
+/* Sign-up protection ("subscription bombing" defence).
+ * Bots type strangers' addresses into newsletter forms so those people are flooded with
+ * confirmation emails. Every layer below is checked before a confirmation is sent:
+ * the website's human check (Turnstile), a trap field, per-IP limits, one confirmation per
+ * address per day (three ever), throwaway-domain blocking, and an hourly/daily ceiling that
+ * pauses sign-ups automatically and alerts the Chair. */
+var SUB_GUARD_DEFAULTS = { paused: false, hourlyCap: 15, dailyCap: 60, blocked: [] };
+var DISPOSABLE_DOMAINS = ['mailinator.com', 'guerrillamail.com', 'guerrillamail.net', 'sharklasers.com', 'grr.la', '10minutemail.com',
+  'tempmail.com', 'temp-mail.org', 'temp-mail.io', 'yopmail.com', 'yopmail.net', 'trashmail.com', 'getnada.com', 'nada.email',
+  'dispostable.com', 'maildrop.cc', 'mintemail.com', 'throwawaymail.com', 'fakeinbox.com', 'mailnesia.com', 'mohmal.com',
+  'emailondeck.com', 'tempail.com', 'tempr.email', 'discard.email', 'mailcatch.com', 'spamgourmet.com', 'moakt.com',
+  'burnermail.io', 'inboxkitten.com', 'mail.tm', 'tmail.ws', 'columeds.us', 'linshiyouxiang.net', 'emltmp.com', 'tmpmail.org'];
+
+function subGuard_() {
+  var g = safeJson_(prop_('SUB_GUARD') || '{}');
+  var out = {};
+  Object.keys(SUB_GUARD_DEFAULTS).forEach(function (k) { out[k] = g[k] !== undefined ? g[k] : SUB_GUARD_DEFAULTS[k]; });
+  out.blocked = (out.blocked || []).map(function (d) { return String(d).trim().toLowerCase(); }).filter(Boolean);
+  return out;
+}
+function subGuardStatus_() {
+  var g = subGuard_();
+  var cache = CacheService.getScriptCache();
+  var until = prop_('SUB_AUTOPAUSE_UNTIL') || '';
+  if (until && new Date(until) <= new Date()) until = '';
+  g.autoPausedUntil = until;
+  g.sentThisHour = Number(cache.get('subconf_h_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMddHH')) || 0);
+  g.sentToday = Number(prop_('SUBCONF_D_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMdd')) || 0);
+  g.blockedToday = Number(cache.get('subblk_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMdd')) || 0);
+  return g;
+}
+function subCountBlocked_() {
+  var cache = CacheService.getScriptCache();
+  var k = 'subblk_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMdd');
+  cache.put(k, String(Number(cache.get(k) || 0) + 1), 21600);
+}
+function subDomainBlocked_(email, g) {
+  var dom = email.split('@')[1] || '';
+  var list = DISPOSABLE_DOMAINS.concat(g.blocked || []);
+  return list.some(function (d) { return dom === d || dom.slice(-(d.length + 1)) === '.' + d; });
+}
+// Reserve one confirmation email within the hourly and daily ceilings. Returns false and
+// pauses sign-ups (with one alert to the Chair) when a ceiling is reached.
+function subReserveSend_(g) {
+  var cache = CacheService.getScriptCache();
+  var props = PropertiesService.getScriptProperties();
+  var hk = 'subconf_h_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMddHH');
+  var dk = 'SUBCONF_D_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMdd');
+  var h = Number(cache.get(hk) || 0), d = Number(props.getProperty(dk) || 0);
+  if (h >= g.hourlyCap || d >= g.dailyCap) {
+    var until = new Date(Date.now() + 6 * 3600 * 1000).toISOString();
+    if (!props.getProperty('SUB_AUTOPAUSE_UNTIL') || new Date(props.getProperty('SUB_AUTOPAUSE_UNTIL')) <= new Date()) {
+      props.setProperty('SUB_AUTOPAUSE_UNTIL', until);
+      log_('system', 'subs.autopause', '', 'hour ' + h + ', day ' + d);
+      try {
+        chairs_().forEach(function (c) {
+          sendSystemEmail_(c.email, '[ABR] Newsletter sign-ups paused automatically', renderEmail_({
+            heading: 'Sign-ups paused for 6 hours',
+            bodyHtml: '<p>The website sent ' + h + ' confirmation emails this hour and ' + d + ' today, which is above the limit you set (' +
+              g.hourlyCap + ' an hour, ' + g.dailyCap + ' a day). This usually means bots are entering other people’s addresses into the sign-up form.</p>' +
+              '<p>New sign-ups are paused until ' + Utilities.formatDate(new Date(until), 'Asia/Kolkata', 'd MMM, h:mm a') + ' IST. Nobody is added to the list without confirming, so no action is needed. You can resume or change the limits under Subscribers in the portal.</p>',
+            button: { label: 'Open Subscribers', url: (prop_('SITE_URL') || 'https://theabr.in') + '/portal/#/subscribers' }, footer: 'system'
+          }));
+        });
+      } catch (e) { log_('system', 'subs.alertFailed', '', e.message); }
+    }
+    return false;
+  }
+  cache.put(hk, String(h + 1), 3700);
+  props.setProperty(dk, String(d + 1));
+  return true;
+}
+
 function publicSubscribe_(p, req) {
-  if (p.website) return { ok: true };                    // honeypot: bots fill hidden fields
+  if (p.website) { subCountBlocked_(); return { ok: true }; }   // trap field: bots fill hidden inputs
   var email = String(p.email || '').trim().toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email) || email.length > 200) throw new Error('Please enter a valid email address.');
+  var g = subGuard_();
+  var busy = 'New sign-ups are paused for a short while. Please try again later.';
+  if (g.paused) throw new Error(busy);
+  var until = prop_('SUB_AUTOPAUSE_UNTIL');
+  if (until && new Date(until) > new Date()) throw new Error(busy);
+  if (subDomainBlocked_(email, g)) { subCountBlocked_(); throw new Error('Please use a permanent email address.'); }
+
   var ip = (req.meta && req.meta.ip) || 'unknown';
   var cache = CacheService.getScriptCache();
-  var n = Number(cache.get('subrl_' + ip) || 0);
-  if (n >= 8) throw new Error('Too many attempts. Please try again later.');
-  cache.put('subrl_' + ip, String(n + 1), 3600);
+  var nh = Number(cache.get('subrl_' + ip) || 0), nd = Number(cache.get('subrld_' + ip) || 0);
+  if (nh >= 3 || nd >= 6) { subCountBlocked_(); throw new Error('Too many attempts. Please try again later.'); }
+  cache.put('subrl_' + ip, String(nh + 1), 3600);
+  cache.put('subrld_' + ip, String(nd + 1), 21600);
 
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
@@ -1723,12 +1807,29 @@ function publicSubscribe_(p, req) {
   try {
     sub = findSub_(email);
     if (sub && sub.status === 'active') return { ok: true };
-    sub = sub || { email: email, createdAt: now_() };
+    // One confirmation per address per 24 hours, and three in total. Answer "ok" either way,
+    // so the form never tells anyone whether an address is already on our list.
+    if (sub && (sub.status === 'pending' || sub.status === 'expired')) {
+      var last = sub.confirmSentAt ? new Date(sub.confirmSentAt) : (sub.createdAt ? new Date(sub.createdAt) : null);
+      var since = last ? Date.now() - last.getTime() : Infinity;
+      if (since > 30 * 24 * 3600 * 1000) sub.confirmCount = '0';      // a fresh start after 30 quiet days
+      if (since < 24 * 3600 * 1000 || Number(sub.confirmCount || 0) >= 3) {
+        subCountBlocked_();
+        return { ok: true };
+      }
+    }
+    if (sub && sub.status === 'unsubscribed' && sub.unsubscribedAt && Date.now() - new Date(sub.unsubscribedAt).getTime() < 24 * 3600 * 1000) {
+      return { ok: true };
+    }
+    if (!subReserveSend_(g)) throw new Error(busy);
+    sub = sub || { email: email, createdAt: now_(), confirmCount: 0 };
     sub.name = String(p.name || sub.name || '').trim().slice(0, 100);
     sub.status = 'pending';
     sub.token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '').slice(0, 8);
     sub.source = String(p.source || 'site').slice(0, 40);
     sub.ip = ip;
+    sub.confirmSentAt = now_();
+    sub.confirmCount = String(Number(sub.confirmCount || 0) + 1);
     writeRow_('Subscribers', SUB_COLS, sub);
   } finally { lock.releaseLock(); }
 
@@ -1738,12 +1839,56 @@ function publicSubscribe_(p, req) {
     heading: 'Confirm your subscription',
     bodyHtml: '<p>Hello' + (sub.name ? ' ' + esc_(sub.name.split(' ')[0]) : '') + ',</p>' +
       '<p>Thank you for signing up to Ahmedabad Business Review. Please confirm your email address to start receiving our latest analysis on business, entrepreneurship, innovation and leadership.</p>' +
-      '<p style="color:#777">If you didn’t sign up, ignore this email and you won’t hear from us.</p>',
+      '<p style="color:#777">If you didn’t sign up, ignore this email: you won’t be added and we won’t email you again about it.</p>',
     button: { label: 'Confirm subscription', url: site + '/subscribe/confirm?t=' + sub.token },
     footer: 'system'
   }), sub.name);
   return { ok: true };
 }
+
+// Unconfirmed sign-ups expire after `days` days: the link stops working and the row is marked expired.
+function expirePendingSubs_(days) {
+  var cutoff = Date.now() - days * 24 * 3600 * 1000, n = 0;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    readRows_('Subscribers', SUB_COLS).forEach(function (s) {
+      if (s.status !== 'pending') return;
+      var t = new Date(s.confirmSentAt || s.createdAt).getTime();
+      if (!(t < cutoff)) return;
+      s.status = 'expired'; s.token = '';
+      writeRow_('Subscribers', SUB_COLS, s); n++;
+    });
+  } finally { lock.releaseLock(); }
+  if (n) log_('system', 'subs.expired', '', n + ' unconfirmed');
+  return n;
+}
+
+function subsGuardSave_(p, req) {
+  requireMailer_(req);
+  var g = subGuard_();
+  if (p.paused !== undefined) g.paused = !!p.paused;
+  if (p.hourlyCap !== undefined) { var h = Math.floor(Number(p.hourlyCap)); if (!(h >= 1 && h <= 500)) throw new Error('Hourly limit must be between 1 and 500.'); g.hourlyCap = h; }
+  if (p.dailyCap !== undefined) { var d = Math.floor(Number(p.dailyCap)); if (!(d >= 1 && d <= 5000)) throw new Error('Daily limit must be between 1 and 5,000.'); g.dailyCap = d; }
+  if (p.blocked !== undefined) {
+    g.blocked = String(p.blocked).split(/[\s,]+/).map(function (x) { return x.trim().toLowerCase().replace(/^@/, ''); })
+      .filter(function (x) { return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(x); }).slice(0, 300);
+  }
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty('SUB_GUARD', JSON.stringify(g));
+  if (p.resume) props.deleteProperty('SUB_AUTOPAUSE_UNTIL');
+  return subsList_(p, req);
+}
+function subsCleanupRoute_(p, req) {
+  requireMailer_(req);
+  var hours = Math.max(0, Math.floor(Number(p.hours === undefined ? 0 : p.hours)));
+  var n = expirePendingSubs_(hours / 24);
+  var r = subsList_(p, req); r.expiredNow = n;
+  return r;
+}
+
+/** Script editor: expire every sign-up that has not been confirmed yet (run once after an attack). */
+function expireAllPendingSubscribers() { Logger.log(expirePendingSubs_(0) + ' unconfirmed sign-ups expired.'); }
 
 function publicConfirm_(p) {
   var lock = LockService.getScriptLock();
@@ -1790,10 +1935,11 @@ function publicUnsubscribe_(p) {
 function subsList_(p, req) {
   requireMailer_(req);
   var rows = readRows_('Subscribers', SUB_COLS);
-  var counts = { active: 0, pending: 0, unsubscribed: 0, instant: 0, weekly: 0, monthly: 0, off: 0 };
+  var counts = { active: 0, pending: 0, unsubscribed: 0, expired: 0, instant: 0, weekly: 0, monthly: 0, off: 0 };
   rows.forEach(function (s) { if (counts[s.status] !== undefined) counts[s.status]++; if (s.status === 'active') counts[subPrefs_(s).freq]++; });
   return {
     counts: counts,
+    guard: subGuardStatus_(),
     subscribers: rows.reverse().map(function (s) {
       var pr = subPrefs_(s);
       return { email: s.email, name: s.name, status: s.status, source: s.source, createdAt: s.createdAt, confirmedAt: s.confirmedAt,
@@ -1998,6 +2144,7 @@ function sendDigest_(freq, from, to) {
   logRaw_('system', 'subs.digest', '', freq + ': ' + n + ' queued');
   return n;
 }
+
 /**
  * Team agreement (confidentiality + ownership of work) and onboarding emails.
  *
@@ -2272,6 +2419,7 @@ function sendPasswordReset_(u, tempPassword) {
     footer: 'team'
   }), u.name);
 }
+
 /**
  * ABR — starter articles (six researched pieces on Gujarat business).
  *
@@ -2373,6 +2521,7 @@ var SEED_ARTICLES = [
   "sources": "Lok Sabha (2026, 3 February). Unstarred Question No. 588: DPIIT-recognised startups, State/UT-wise as on 31 December 2025 (Ministry of Commerce and Industry). https://eparlib.sansad.in/bitstream/123456789/3020061/1/AU588_lOfCvN.pdf\nPress Information Bureau (2026). Startups recognised by DPIIT as on 31 January 2026. https://pib.gov.in/PressReleasePage.aspx?PRID=2241313\nInc42 (2026). Centre recognises record 55,200 startups in FY26. https://inc42.com/?p=555314\nOnmanorama (2026, 18 April). Govt recognises over 55,200 entities as startups in 2025-26 (States’ Startup Ranking Framework). https://www.onmanorama.com/upsc/current-affairs/2026/04/18/govt-recognises-55200-entities-as-startups-in-2025-26.html\nKNN India (2026, 12 June). Gujarat emerges as leading startup hub with over 19,000 DPIIT-recognised startups. https://knnindia.co.in/news/newsdetails/state/gujarat/gujarat-emerges-as-leading-startup-hub-with-over-19000-dpiit-recognised-startups\nAscendants (2026, 12 June). Gujarat crosses 19,000 DPIIT-recognised startups (WEstart and seed support figures). https://ascendants.in/industry_events/gujarat-19000-dpiit-recognised-startups-startup-india-rankings/attachment/gujarat-startups/\nNew Kerala / ANI (2026, 12 June). Gujarat’s startup success: i-Hub has supported 750+ startups. https://www.newkerala.com/news/a/over-19000-dpiit-recognised-ventures-gujarat-powering-indias-start-up-472.htm\nStartup Feed (2026). Top 10 state startup policies in India, ranked for 2026 (SRF 5.0). https://startupfeed.in/?p=7254"
  }
 ];
+
 /**
  * ABR features: partners (partner / promoted articles and the co-brand kit),
  * article import, and AI-assisted drafts (generated by the website with Groq).
@@ -2687,6 +2836,7 @@ function aiSettingsSave_(p, req) {
   }
   return aiSettingsGet_(p, req);
 }
+
 /**
  * ABR records: password reset, terms of office, certificates, letters on letterhead,
  * open submissions and tracking, issues (volume/number) and Zenodo DOIs.
@@ -2851,6 +3001,9 @@ function recordsHousekeeping_() {
   if (props.getProperty('LAST_HOUSEKEEPING') === hour) return;
   props.setProperty('LAST_HOUSEKEEPING', hour);
   termsCheck_();
+  if (typeof expirePendingSubs_ === 'function') {
+    try { expirePendingSubs_(7); } catch (e) { log_('system', 'subsExpireFailed', '', e.message); }
+  }
   if (typeof plannerReminders_ === 'function') {
     try { plannerReminders_(); } catch (e) { log_('system', 'plannerRemindFailed', '', e.message); }
   }
@@ -3748,6 +3901,7 @@ function fetchArticleFile_(a) {
   if (h.getResponseCode() !== 200) throw new Error('Could not fetch the article file from the website (' + h.getResponseCode() + ').');
   return { name: a.id + '.html', bytes: h.getBlob().getBytes() };
 }
+
 /**
  * ABR approval records: every significant approval produces a numbered record
  * (ABRA-YYYY-NNNN) printed on black-and-white letterhead, signed and filed.
@@ -4058,6 +4212,7 @@ function approvalVerify_(ref) {
   return { kind: 'approval', record: { id: x.id, category: (APPROVAL_KINDS[x.kind] || APPROVAL_KINDS.manual).label,
     decidedAt: x.decidedAt, level: x.level, status: x.status, filedAt: x.filedAt } };
 }
+
 /**
  * Contributor accounts for "Write for ABR": outside writers sign up, verify their email,
  * sign in, submit articles, follow every submission, send revisions and see their certificates.
@@ -4259,6 +4414,7 @@ function contribGet_(p) {
   return { id: a.id, title: a.title, standfirst: a.standfirst, section: a.section, type: a.type, sources: a.sources,
            body: a.body, status: a.status, note: a.status === 'changes_requested' ? a.reviewNote : '' };
 }
+
 /**
  * Rights and permissions: anyone can ask to reuse an ABR article or a whole issue
  * (teaching, course packs, research, reprints, translation, commercial use …).
@@ -4547,6 +4703,7 @@ function permsSettingsSave_(p, req) {
   log_(u.email, 'perm.settings', '', '');
   return permSettings_();
 }
+
 /**
  * Editorial planner: a task board (who is doing what) and a calendar of publication cycles.
  *  - Tasks: assigned to a team member, optionally linked to an issue and/or article, with a due date.
@@ -4794,6 +4951,7 @@ function plannerReminders_() {
       '</ul>' + portalLink_());
   });
 }
+
 /**
  * Two-factor sign-in (mandatory for every team account, including the Chair).
  *
@@ -4995,6 +5153,7 @@ function reset2fa(email) {
   log_('script-owner', 'tfa.reset', '', u.email);
   Logger.log('Two-factor sign-in reset for ' + u.email + '. They will set it up again at their next sign-in.');
 }
+
 /**
  * Site appearance and the Chair's signature:
  *  - optional "drafted with AI assistance" note on articles (off by default; the disclosure already says it);
@@ -5281,6 +5440,7 @@ function marketsStripData_() {
   var d = new Date(m.asOf.length === 10 ? m.asOf + 'T15:30:00+05:30' : m.asOf + ':00+05:30');
   return { date: Utilities.formatDate(d, 'Asia/Kolkata', 'd MMM'), items: m.items.slice(0, 5) };
 }
+
 /**
  * Markets desk: the closing levels shown on /markets and in the optional masthead strip.
  *
@@ -5375,6 +5535,7 @@ function marketsLive_(p, req) {
   log_(u.email, 'markets.live', '', (m.live ? 'on ' : 'off ') + m.exchange);
   return marketsRaw_();
 }
+
 /**
  * Company profiles behind the downloadable "ABR Company Brief" PDF on each stock page.
  *
@@ -5461,3 +5622,4 @@ function companiesSave_(p, req) {
   log_(u.email, 'company.' + c.status, '', code);
   return companyView_(c, true);
 }
+

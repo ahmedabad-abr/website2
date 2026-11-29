@@ -1031,6 +1031,7 @@ async function viewMail() {
 async function viewSubscribers() {
   shell('subs', `<header class="p-head"><h1>Subscribers</h1><button class="btn ghost" id="csv">Export CSV</button></header>
   <div id="subcounts"></div>
+  <div id="subguard"></div>
   <form id="subAdd" class="p-card p-inline-form">
     <h3>Add a subscriber</h3>
     <div class="p-grid3"><input name="email" type="email" placeholder="Email" required><input name="name" placeholder="Name (optional)"><button class="btn" type="submit">Add</button></div>
@@ -1042,22 +1043,58 @@ async function viewSubscribers() {
   let data;
   const draw = () => {
     const c = data.counts;
-    $('#subcounts').innerHTML = `<div class="p-mailbar"><div><span class="muted small">Active</span><b>${c.active}</b></div><div><span class="muted small">Awaiting confirmation</span><b>${c.pending}</b></div><div><span class="muted small">Unsubscribed</span><b>${c.unsubscribed}</b></div></div>`;
+    $('#subcounts').innerHTML = `<div class="p-mailbar"><div><span class="muted small">Active</span><b>${c.active}</b></div><div><span class="muted small">Awaiting confirmation</span><b>${c.pending}</b></div><div><span class="muted small">Unsubscribed</span><b>${c.unsubscribed}</b></div>${c.expired ? `<div><span class="muted small">Expired, never confirmed</span><b>${c.expired}</b></div>` : ''}</div>`;
+    drawGuard();
     const q = $('#subSearch').value.trim().toLowerCase();
     const rows = data.subscribers.filter((s) => !q || s.email.includes(q) || (s.name || '').toLowerCase().includes(q));
     $('#list').className = '';
     $('#list').innerHTML = rows.length ? `<table class="p-table"><thead><tr><th>Email</th><th>Name</th><th>Status</th><th>Receives</th><th>Source</th><th>Signed up</th><th></th></tr></thead><tbody>
       ${rows.slice(0, 500).map((s) => `<tr><td>${esc(s.email)}</td><td>${esc(s.name || '')}</td>
-        <td><span class="p-badge ${s.status === 'active' ? 's-published' : s.status === 'pending' ? 's-submitted' : 's-rejected'}">${esc(s.status)}</span></td>
+        <td><span class="p-badge ${s.status === 'active' ? 's-published' : s.status === 'pending' ? 's-submitted' : s.status === 'expired' ? 's-draft' : 's-rejected'}">${esc(s.status)}</span></td>
         <td class="small">${({ instant: 'Every article', weekly: 'Weekly digest', monthly: 'Monthly digest', off: 'No article emails' })[s.freq] || ''}${s.sections && s.sections.length ? '<div class="muted">' + esc(s.sections.join(', ')) + '</div>' : ''}<div class="muted">${[s.issues ? 'issues' : '', s.news ? 'newsletters' : ''].filter(Boolean).join(' · ')}</div></td>
         <td class="small">${esc(s.source || '')}</td><td class="small">${fmt(s.createdAt)}</td>
-        <td>${s.status !== 'unsubscribed' ? `<button class="p-link danger" data-rm="${esc(s.email)}">Unsubscribe</button>` : ''}</td></tr>`).join('')}</tbody></table>
+        <td>${s.status !== 'unsubscribed' && s.status !== 'expired' ? `<button class="p-link danger" data-rm="${esc(s.email)}">Unsubscribe</button>` : ''}</td></tr>`).join('')}</tbody></table>
       ${rows.length > 500 ? '<p class="muted small">Showing the first 500. Use search or export to see all.</p>' : ''}`
       : '<div class="p-empty">No subscribers yet. The sign-up form is in the footer of every page and at the end of every article.</div>';
     $$('[data-rm]').forEach((b) => b.onclick = () => {
       if (!confirm(`Unsubscribe ${b.dataset.rm}?`)) return;
       busy(b, async () => { data = await api('subs.remove', { email: b.dataset.rm }); draw(); }).catch(() => {});
     });
+  };
+  // Sign-up protection: stops bots using our form to flood strangers with confirmation emails.
+  const drawGuard = () => {
+    const g = data.guard;
+    if (!g) { $('#subguard').innerHTML = ''; return; }
+    const paused = g.paused || g.autoPausedUntil;
+    $('#subguard').innerHTML = `<form class="p-card" id="subGuard">
+      <h3>Sign-up protection ${paused ? '<span class="p-badge s-rejected">Sign-ups paused</span>' : '<span class="p-badge s-published">On</span>'}</h3>
+      <p class="muted small">Confirmation emails sent: <b>${g.sentThisHour}</b> this hour, <b>${g.sentToday}</b> today. Suspicious attempts stopped today: <b>${g.blockedToday}</b>.
+        Each address gets at most one confirmation a day and three in total, and unconfirmed sign-ups expire after 7 days.</p>
+      ${g.autoPausedUntil ? `<p class="small"><b>Paused automatically</b> until ${fmt(g.autoPausedUntil)} because the limit below was reached. <button type="button" class="p-link" id="sgResume">Resume now</button></p>` : ''}
+      <label class="p-check"><input type="checkbox" name="paused" ${g.paused ? 'checked' : ''}> Pause all new sign-ups</label>
+      <div class="p-grid3">
+        <label>Most confirmations an hour<input name="hourlyCap" type="number" min="1" max="500" value="${g.hourlyCap}"></label>
+        <label>Most confirmations a day<input name="dailyCap" type="number" min="1" max="5000" value="${g.dailyCap}"></label>
+      </div>
+      <p class="muted small">If either limit is reached, sign-ups pause for 6 hours and the Chair gets an email.</p>
+      <label>Extra blocked email domains<textarea name="blocked" rows="2" placeholder="example.com, another.net">${esc((g.blocked || []).join(', '))}</textarea></label>
+      <p class="muted small">Common throwaway-email services are already blocked.</p>
+      <div class="p-row"><button class="btn" type="submit">Save protection settings</button>
+        ${c.pending ? `<button type="button" class="btn ghost" id="sgExpire">Expire all ${c.pending} unconfirmed sign-ups</button>` : ''}</div>
+    </form>`;
+    $('#subGuard').onsubmit = (e) => {
+      e.preventDefault();
+      const f = e.target;
+      busy($('button[type=submit]', f), async () => {
+        data = await api('subs.guard.save', { paused: f.paused.checked, hourlyCap: f.hourlyCap.value, dailyCap: f.dailyCap.value, blocked: f.blocked.value });
+        draw(); toast('Protection settings saved', 'ok');
+      }).catch(() => {});
+    };
+    if ($('#sgResume')) $('#sgResume').onclick = (e) => busy(e.target, async () => { data = await api('subs.guard.save', { resume: true }); draw(); toast('Sign-ups resumed', 'ok'); }).catch(() => {});
+    if ($('#sgExpire')) $('#sgExpire').onclick = (e) => {
+      if (!confirm('Expire every sign-up that has not been confirmed yet? Their confirmation links will stop working. Real readers can simply sign up again.')) return;
+      busy(e.target, async () => { data = await api('subs.cleanup', { hours: 0 }); draw(); toast(`${data.expiredNow} unconfirmed sign-ups expired`, 'ok'); }).catch(() => {});
+    };
   };
   data = await api('subs.list');
   draw();

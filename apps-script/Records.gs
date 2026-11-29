@@ -162,6 +162,9 @@ function recordsHousekeeping_() {
   if (props.getProperty('LAST_HOUSEKEEPING') === hour) return;
   props.setProperty('LAST_HOUSEKEEPING', hour);
   termsCheck_();
+  if (typeof expirePendingSubs_ === 'function') {
+    try { expirePendingSubs_(7); } catch (e) { log_('system', 'subsExpireFailed', '', e.message); }
+  }
   if (typeof plannerReminders_ === 'function') {
     try { plannerReminders_(); } catch (e) { log_('system', 'plannerRemindFailed', '', e.message); }
   }

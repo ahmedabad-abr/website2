@@ -12,7 +12,7 @@ var QUEUE_COLS = ['id', 'campaignId', 'kind', 'to', 'name', 'token', 'subject', 
 var CAMPAIGN_COLS = ['id', 'subject', 'preheader', 'audience', 'createdBy', 'createdAt', 'total',
                      'html_1', 'html_2', 'html_3', 'html_4'];
 var SUB_COLS = ['email', 'name', 'status', 'token', 'source', 'createdAt', 'confirmedAt', 'unsubscribedAt', 'ip',
-                'prefs', 'prefsUpdatedAt'];
+                'prefs', 'prefsUpdatedAt', 'confirmSentAt', 'confirmCount'];
 // What a subscriber receives. freq: 'instant' (every new article), 'weekly', 'monthly' or 'off'.
 var SUB_FREQS = ['instant', 'weekly', 'monthly', 'off'];
 var SUB_DEFAULT_PREFS = { freq: 'weekly', sections: [], issues: true, news: true };
@@ -43,6 +43,8 @@ var MAIL_ROUTES = {
   'subs.list':           subsList_,
   'subs.add':            subsAdd_,
   'subs.remove':         subsRemove_,
+  'subs.guard.save':     subsGuardSave_,
+  'subs.cleanup':        subsCleanupRoute_,
   'public.subscribe':    publicSubscribe_,
   'public.confirmSubscribe': publicConfirm_,
   'public.unsubscribe':  publicUnsubscribe_,
@@ -640,15 +642,96 @@ function findSub_(email) {
   return readRows_('Subscribers', SUB_COLS).filter(function (s) { return s.email === email; })[0] || null;
 }
 
+/* Sign-up protection ("subscription bombing" defence).
+ * Bots type strangers' addresses into newsletter forms so those people are flooded with
+ * confirmation emails. Every layer below is checked before a confirmation is sent:
+ * the website's human check (Turnstile), a trap field, per-IP limits, one confirmation per
+ * address per day (three ever), throwaway-domain blocking, and an hourly/daily ceiling that
+ * pauses sign-ups automatically and alerts the Chair. */
+var SUB_GUARD_DEFAULTS = { paused: false, hourlyCap: 15, dailyCap: 60, blocked: [] };
+var DISPOSABLE_DOMAINS = ['mailinator.com', 'guerrillamail.com', 'guerrillamail.net', 'sharklasers.com', 'grr.la', '10minutemail.com',
+  'tempmail.com', 'temp-mail.org', 'temp-mail.io', 'yopmail.com', 'yopmail.net', 'trashmail.com', 'getnada.com', 'nada.email',
+  'dispostable.com', 'maildrop.cc', 'mintemail.com', 'throwawaymail.com', 'fakeinbox.com', 'mailnesia.com', 'mohmal.com',
+  'emailondeck.com', 'tempail.com', 'tempr.email', 'discard.email', 'mailcatch.com', 'spamgourmet.com', 'moakt.com',
+  'burnermail.io', 'inboxkitten.com', 'mail.tm', 'tmail.ws', 'columeds.us', 'linshiyouxiang.net', 'emltmp.com', 'tmpmail.org'];
+
+function subGuard_() {
+  var g = safeJson_(prop_('SUB_GUARD') || '{}');
+  var out = {};
+  Object.keys(SUB_GUARD_DEFAULTS).forEach(function (k) { out[k] = g[k] !== undefined ? g[k] : SUB_GUARD_DEFAULTS[k]; });
+  out.blocked = (out.blocked || []).map(function (d) { return String(d).trim().toLowerCase(); }).filter(Boolean);
+  return out;
+}
+function subGuardStatus_() {
+  var g = subGuard_();
+  var cache = CacheService.getScriptCache();
+  var until = prop_('SUB_AUTOPAUSE_UNTIL') || '';
+  if (until && new Date(until) <= new Date()) until = '';
+  g.autoPausedUntil = until;
+  g.sentThisHour = Number(cache.get('subconf_h_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMddHH')) || 0);
+  g.sentToday = Number(prop_('SUBCONF_D_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMdd')) || 0);
+  g.blockedToday = Number(cache.get('subblk_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMdd')) || 0);
+  return g;
+}
+function subCountBlocked_() {
+  var cache = CacheService.getScriptCache();
+  var k = 'subblk_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMdd');
+  cache.put(k, String(Number(cache.get(k) || 0) + 1), 21600);
+}
+function subDomainBlocked_(email, g) {
+  var dom = email.split('@')[1] || '';
+  var list = DISPOSABLE_DOMAINS.concat(g.blocked || []);
+  return list.some(function (d) { return dom === d || dom.slice(-(d.length + 1)) === '.' + d; });
+}
+// Reserve one confirmation email within the hourly and daily ceilings. Returns false and
+// pauses sign-ups (with one alert to the Chair) when a ceiling is reached.
+function subReserveSend_(g) {
+  var cache = CacheService.getScriptCache();
+  var props = PropertiesService.getScriptProperties();
+  var hk = 'subconf_h_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMddHH');
+  var dk = 'SUBCONF_D_' + Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyyMMdd');
+  var h = Number(cache.get(hk) || 0), d = Number(props.getProperty(dk) || 0);
+  if (h >= g.hourlyCap || d >= g.dailyCap) {
+    var until = new Date(Date.now() + 6 * 3600 * 1000).toISOString();
+    if (!props.getProperty('SUB_AUTOPAUSE_UNTIL') || new Date(props.getProperty('SUB_AUTOPAUSE_UNTIL')) <= new Date()) {
+      props.setProperty('SUB_AUTOPAUSE_UNTIL', until);
+      log_('system', 'subs.autopause', '', 'hour ' + h + ', day ' + d);
+      try {
+        chairs_().forEach(function (c) {
+          sendSystemEmail_(c.email, '[ABR] Newsletter sign-ups paused automatically', renderEmail_({
+            heading: 'Sign-ups paused for 6 hours',
+            bodyHtml: '<p>The website sent ' + h + ' confirmation emails this hour and ' + d + ' today, which is above the limit you set (' +
+              g.hourlyCap + ' an hour, ' + g.dailyCap + ' a day). This usually means bots are entering other people’s addresses into the sign-up form.</p>' +
+              '<p>New sign-ups are paused until ' + Utilities.formatDate(new Date(until), 'Asia/Kolkata', 'd MMM, h:mm a') + ' IST. Nobody is added to the list without confirming, so no action is needed. You can resume or change the limits under Subscribers in the portal.</p>',
+            button: { label: 'Open Subscribers', url: (prop_('SITE_URL') || 'https://theabr.in') + '/portal/#/subscribers' }, footer: 'system'
+          }));
+        });
+      } catch (e) { log_('system', 'subs.alertFailed', '', e.message); }
+    }
+    return false;
+  }
+  cache.put(hk, String(h + 1), 3700);
+  props.setProperty(dk, String(d + 1));
+  return true;
+}
+
 function publicSubscribe_(p, req) {
-  if (p.website) return { ok: true };                    // honeypot: bots fill hidden fields
+  if (p.website) { subCountBlocked_(); return { ok: true }; }   // trap field: bots fill hidden inputs
   var email = String(p.email || '').trim().toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email) || email.length > 200) throw new Error('Please enter a valid email address.');
+  var g = subGuard_();
+  var busy = 'New sign-ups are paused for a short while. Please try again later.';
+  if (g.paused) throw new Error(busy);
+  var until = prop_('SUB_AUTOPAUSE_UNTIL');
+  if (until && new Date(until) > new Date()) throw new Error(busy);
+  if (subDomainBlocked_(email, g)) { subCountBlocked_(); throw new Error('Please use a permanent email address.'); }
+
   var ip = (req.meta && req.meta.ip) || 'unknown';
   var cache = CacheService.getScriptCache();
-  var n = Number(cache.get('subrl_' + ip) || 0);
-  if (n >= 8) throw new Error('Too many attempts. Please try again later.');
-  cache.put('subrl_' + ip, String(n + 1), 3600);
+  var nh = Number(cache.get('subrl_' + ip) || 0), nd = Number(cache.get('subrld_' + ip) || 0);
+  if (nh >= 3 || nd >= 6) { subCountBlocked_(); throw new Error('Too many attempts. Please try again later.'); }
+  cache.put('subrl_' + ip, String(nh + 1), 3600);
+  cache.put('subrld_' + ip, String(nd + 1), 21600);
 
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
@@ -656,12 +739,29 @@ function publicSubscribe_(p, req) {
   try {
     sub = findSub_(email);
     if (sub && sub.status === 'active') return { ok: true };
-    sub = sub || { email: email, createdAt: now_() };
+    // One confirmation per address per 24 hours, and three in total. Answer "ok" either way,
+    // so the form never tells anyone whether an address is already on our list.
+    if (sub && (sub.status === 'pending' || sub.status === 'expired')) {
+      var last = sub.confirmSentAt ? new Date(sub.confirmSentAt) : (sub.createdAt ? new Date(sub.createdAt) : null);
+      var since = last ? Date.now() - last.getTime() : Infinity;
+      if (since > 30 * 24 * 3600 * 1000) sub.confirmCount = '0';      // a fresh start after 30 quiet days
+      if (since < 24 * 3600 * 1000 || Number(sub.confirmCount || 0) >= 3) {
+        subCountBlocked_();
+        return { ok: true };
+      }
+    }
+    if (sub && sub.status === 'unsubscribed' && sub.unsubscribedAt && Date.now() - new Date(sub.unsubscribedAt).getTime() < 24 * 3600 * 1000) {
+      return { ok: true };
+    }
+    if (!subReserveSend_(g)) throw new Error(busy);
+    sub = sub || { email: email, createdAt: now_(), confirmCount: 0 };
     sub.name = String(p.name || sub.name || '').trim().slice(0, 100);
     sub.status = 'pending';
     sub.token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '').slice(0, 8);
     sub.source = String(p.source || 'site').slice(0, 40);
     sub.ip = ip;
+    sub.confirmSentAt = now_();
+    sub.confirmCount = String(Number(sub.confirmCount || 0) + 1);
     writeRow_('Subscribers', SUB_COLS, sub);
   } finally { lock.releaseLock(); }
 
@@ -671,12 +771,56 @@ function publicSubscribe_(p, req) {
     heading: 'Confirm your subscription',
     bodyHtml: '<p>Hello' + (sub.name ? ' ' + esc_(sub.name.split(' ')[0]) : '') + ',</p>' +
       '<p>Thank you for signing up to Ahmedabad Business Review. Please confirm your email address to start receiving our latest analysis on business, entrepreneurship, innovation and leadership.</p>' +
-      '<p style="color:#777">If you didn’t sign up, ignore this email and you won’t hear from us.</p>',
+      '<p style="color:#777">If you didn’t sign up, ignore this email: you won’t be added and we won’t email you again about it.</p>',
     button: { label: 'Confirm subscription', url: site + '/subscribe/confirm?t=' + sub.token },
     footer: 'system'
   }), sub.name);
   return { ok: true };
 }
+
+// Unconfirmed sign-ups expire after `days` days: the link stops working and the row is marked expired.
+function expirePendingSubs_(days) {
+  var cutoff = Date.now() - days * 24 * 3600 * 1000, n = 0;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    readRows_('Subscribers', SUB_COLS).forEach(function (s) {
+      if (s.status !== 'pending') return;
+      var t = new Date(s.confirmSentAt || s.createdAt).getTime();
+      if (!(t < cutoff)) return;
+      s.status = 'expired'; s.token = '';
+      writeRow_('Subscribers', SUB_COLS, s); n++;
+    });
+  } finally { lock.releaseLock(); }
+  if (n) log_('system', 'subs.expired', '', n + ' unconfirmed');
+  return n;
+}
+
+function subsGuardSave_(p, req) {
+  requireMailer_(req);
+  var g = subGuard_();
+  if (p.paused !== undefined) g.paused = !!p.paused;
+  if (p.hourlyCap !== undefined) { var h = Math.floor(Number(p.hourlyCap)); if (!(h >= 1 && h <= 500)) throw new Error('Hourly limit must be between 1 and 500.'); g.hourlyCap = h; }
+  if (p.dailyCap !== undefined) { var d = Math.floor(Number(p.dailyCap)); if (!(d >= 1 && d <= 5000)) throw new Error('Daily limit must be between 1 and 5,000.'); g.dailyCap = d; }
+  if (p.blocked !== undefined) {
+    g.blocked = String(p.blocked).split(/[\s,]+/).map(function (x) { return x.trim().toLowerCase().replace(/^@/, ''); })
+      .filter(function (x) { return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(x); }).slice(0, 300);
+  }
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty('SUB_GUARD', JSON.stringify(g));
+  if (p.resume) props.deleteProperty('SUB_AUTOPAUSE_UNTIL');
+  return subsList_(p, req);
+}
+function subsCleanupRoute_(p, req) {
+  requireMailer_(req);
+  var hours = Math.max(0, Math.floor(Number(p.hours === undefined ? 0 : p.hours)));
+  var n = expirePendingSubs_(hours / 24);
+  var r = subsList_(p, req); r.expiredNow = n;
+  return r;
+}
+
+/** Script editor: expire every sign-up that has not been confirmed yet (run once after an attack). */
+function expireAllPendingSubscribers() { Logger.log(expirePendingSubs_(0) + ' unconfirmed sign-ups expired.'); }
 
 function publicConfirm_(p) {
   var lock = LockService.getScriptLock();
@@ -723,10 +867,11 @@ function publicUnsubscribe_(p) {
 function subsList_(p, req) {
   requireMailer_(req);
   var rows = readRows_('Subscribers', SUB_COLS);
-  var counts = { active: 0, pending: 0, unsubscribed: 0, instant: 0, weekly: 0, monthly: 0, off: 0 };
+  var counts = { active: 0, pending: 0, unsubscribed: 0, expired: 0, instant: 0, weekly: 0, monthly: 0, off: 0 };
   rows.forEach(function (s) { if (counts[s.status] !== undefined) counts[s.status]++; if (s.status === 'active') counts[subPrefs_(s).freq]++; });
   return {
     counts: counts,
+    guard: subGuardStatus_(),
     subscribers: rows.reverse().map(function (s) {
       var pr = subPrefs_(s);
       return { email: s.email, name: s.name, status: s.status, source: s.source, createdAt: s.createdAt, confirmedAt: s.confirmedAt,
