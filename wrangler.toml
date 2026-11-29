@@ -16,7 +16,7 @@ not_found_handling = "none"
 SITE_URL = "https://theabr.in"
 # Cloudflare Turnstile site key for the newsletter form (public, safe here). Paste yours between the quotes.
 # The matching TURNSTILE_SECRET goes in Worker → Settings → Variables and Secrets as a Secret.
-TURNSTILE_SITE_KEY = ""
+TURNSTILE_SITE_KEY = "0x4AAAAAAGYQVzY_-r4odlYt"
 
 # APPS_SCRIPT_URL and API_SECRET: add them in the Cloudflare dashboard as Secrets
 # (Worker → Settings → Variables and Secrets), never in this file.
